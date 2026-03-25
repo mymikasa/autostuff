@@ -1,14 +1,13 @@
 """Node implementations for the PR review LangGraph workflow.
 
 Each node accepts PRReviewState and returns a partial dict with the fields
-it is responsible for. Nodes for fetch_pr_metadata, post_review, smart_filter,
-run_security_scan, review_files, and synthesize are implemented.
-load_context, check_incremental, persist_results are stubs pending Phase 4.
+it is responsible for.
 """
 
 import asyncio
 import json
 import logging
+import os
 import re
 
 from app.core.config import settings
@@ -17,7 +16,9 @@ from app.services.github_service import GitHubService
 from app.services.git_service import GitService
 from app.services.llm_service import get_llm
 from app.services.security_service import SecurityService
+from app.services.openviking_service import get_openviking_service
 from app.tools.file_classifier import classify_files
+from app.tools.content_hasher import hash_content
 from app.prompts.review import build_file_review_prompt
 from app.prompts.summary import build_summary_prompt
 
@@ -63,9 +64,44 @@ async def fetch_pr_metadata(state: PRReviewState) -> dict:
 
 async def load_context(state: PRReviewState) -> dict:
     """Read .review.md rules and query OpenViking for codebase knowledge."""
+    review_rules = ""
+    codebase_knowledge: list[str] = []
+
+    # 1. Read .review.md from the repo root
+    repo_path = state.get("repo_local_path", "")
+    if repo_path:
+        review_md = os.path.join(repo_path, ".review.md")
+        if os.path.isfile(review_md):
+            try:
+                with open(review_md) as f:
+                    review_rules = f.read()
+                logger.info("Loaded review rules from %s", review_md)
+            except OSError as exc:
+                logger.warning("Failed to read .review.md: %s", exc)
+
+    # 2. Query OpenViking for codebase knowledge relevant to this PR
+    try:
+        ov = get_openviking_service()
+
+        # Build a query from PR title + changed file paths
+        pr_title = state.get("pr_title", "")
+        changed_paths = " ".join(
+            f.get("filename", "") for f in state.get("changed_files", [])[:10]
+        )
+        query = f"{pr_title} {changed_paths}".strip()
+
+        if query:
+            codebase_knowledge = ov.query_codebase_knowledge(query, limit=5)
+            logger.info(
+                "Loaded %d codebase knowledge snippets from OpenViking",
+                len(codebase_knowledge),
+            )
+    except Exception as exc:
+        logger.warning("OpenViking context loading failed: %s", exc)
+
     return {
-        "review_rules": "",
-        "codebase_knowledge": [],
+        "review_rules": review_rules,
+        "codebase_knowledge": codebase_knowledge,
     }
 
 
@@ -90,10 +126,59 @@ async def smart_filter(state: PRReviewState) -> dict:
 
 
 async def check_incremental(state: PRReviewState) -> dict:
-    """Query OpenViking for previous reviews; skip unchanged files."""
+    """Query OpenViking for previous reviews; skip unchanged files.
+
+    Compares content hashes of files in the current PR against the last
+    stored review.  Files whose hash hasn't changed are skipped.
+    """
+    files_to_review = state.get("files_to_review", [])
+    repo_path = state.get("repo_local_path", "")
+    head_sha = state.get("head_sha", "")
+    repo_full_name = state.get("repo_full_name", "")
+    pr_number = state.get("pr_number", 0)
+
+    previously_reviewed: dict[str, str] = {}  # path -> hash
+    files_needing_review: list[str] = []
+
+    # Try to load previous review from OpenViking
+    prev_record = None
+    try:
+        ov = get_openviking_service()
+        prev_record = ov.get_previous_review(repo_full_name, pr_number)
+    except Exception as exc:
+        logger.warning("Failed to query previous review: %s", exc)
+
+    old_hashes: dict[str, str] = {}
+    if prev_record:
+        old_hashes = prev_record.get("file_hashes", {})
+        logger.info(
+            "Found previous review for PR #%d with %d file hashes",
+            pr_number, len(old_hashes),
+        )
+
+    # Compute current content hashes and compare
+    git_svc = GitService()
+    for file_path in files_to_review:
+        content = ""
+        if repo_path and head_sha:
+            content = git_svc.read_file_at_commit(repo_path, head_sha, file_path) or ""
+
+        current_hash = hash_content(content)
+
+        if file_path in old_hashes and old_hashes[file_path] == current_hash:
+            # File unchanged since last review — skip
+            previously_reviewed[file_path] = current_hash
+            logger.debug("Skipping unchanged file: %s", file_path)
+        else:
+            files_needing_review.append(file_path)
+
+    logger.info(
+        "Incremental check: %d files need review, %d unchanged (skipped)",
+        len(files_needing_review), len(previously_reviewed),
+    )
     return {
-        "previously_reviewed": {},
-        "files_needing_review": [],
+        "previously_reviewed": previously_reviewed,
+        "files_needing_review": files_needing_review,
     }
 
 
@@ -363,5 +448,53 @@ async def post_review(state: PRReviewState) -> dict:
 
 
 async def persist_results(state: PRReviewState) -> dict:
-    """Store review results and knowledge in OpenViking."""
+    """Store review results and knowledge in OpenViking.
+
+    1. Compute content hashes for all reviewed files.
+    2. Save the review record (hashes + summary) for incremental review.
+    3. Index the repo in OpenViking for codebase knowledge (non-blocking).
+    """
+    repo_full_name = state.get("repo_full_name", "")
+    pr_number = state.get("pr_number", 0)
+    head_sha = state.get("head_sha", "")
+    repo_path = state.get("repo_local_path", "")
+
+    # Compute content hashes for all files that were reviewed
+    files_reviewed = state.get("files_needing_review") or state.get("files_to_review", [])
+    git_svc = GitService()
+    file_hashes: dict[str, str] = {}
+
+    for file_path in files_reviewed:
+        content = ""
+        if repo_path and head_sha:
+            content = git_svc.read_file_at_commit(repo_path, head_sha, file_path) or ""
+        file_hashes[file_path] = hash_content(content)
+
+    # Also include previously reviewed (unchanged) file hashes
+    file_hashes.update(state.get("previously_reviewed", {}))
+
+    try:
+        ov = get_openviking_service()
+
+        # Store review record
+        ov.store_review(
+            repo_full_name=repo_full_name,
+            pr_number=pr_number,
+            head_sha=head_sha,
+            file_hashes=file_hashes,
+            review_data={
+                "summary": state.get("summary", ""),
+                "review_event": state.get("review_event", ""),
+                "inline_comments": state.get("inline_comments", []),
+            },
+        )
+        logger.info("Persisted review for %s PR #%d", repo_full_name, pr_number)
+
+        # Index repo for codebase knowledge (fire and forget)
+        if repo_path:
+            ov.index_repo(repo_path, repo_full_name)
+
+    except Exception as exc:
+        logger.error("Failed to persist results to OpenViking: %s", exc)
+
     return {}
