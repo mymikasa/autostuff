@@ -6,7 +6,7 @@ class Settings(BaseSettings):
     OPENAI_API_KEY: str = ""
     OPENAI_MODEL: str = "gpt-4-turbo"
     ANTHROPIC_API_KEY: str = ""
-    DEEPSEEK_API_KEY: str = "sk-87de4786130c471496f158d94c34c152"
+    DEEPSEEK_API_KEY: str = ""
     LLM_PROVIDER: str = "deepseek"
     LLM_MODEL: str = "deepseek-chat"
     OPENVIKING_DATA_PATH: str = "./data/openviking"
@@ -15,6 +15,6 @@ class Settings(BaseSettings):
 
     LOG_LEVEL: str = "INFO"
 
-    model_config = SettingsConfigDict(env_file=".env.example", extra="ignore")
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
 settings = Settings()
