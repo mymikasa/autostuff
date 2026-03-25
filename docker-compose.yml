@@ -1,0 +1,15 @@
+services:
+  review-agent:
+    build: .
+    ports:
+      - "9898:9898"
+    env_file:
+      - .env.example
+    volumes:
+      - review-data:/app/data
+      - repos:/data/repos
+    restart: unless-stopped
+
+volumes:
+  review-data:
+  repos:

@@ -64,6 +64,9 @@ async def fetch_pr_metadata(state: PRReviewState) -> dict:
 
 async def load_context(state: PRReviewState) -> dict:
     """Read .review.md rules and query OpenViking for codebase knowledge."""
+    if state.get("error"):
+        return {"review_rules": "", "codebase_knowledge": []}
+
     review_rules = ""
     codebase_knowledge: list[str] = []
 
@@ -107,6 +110,9 @@ async def load_context(state: PRReviewState) -> dict:
 
 async def smart_filter(state: PRReviewState) -> dict:
     """Classify files by risk and select which to review."""
+    if state.get("error"):
+        return {"file_priority": [], "files_to_review": [], "files_skipped": []}
+
     changed_files = state.get("changed_files", [])
     if not changed_files:
         return {"file_priority": [], "files_to_review": [], "files_skipped": []}
@@ -131,6 +137,9 @@ async def check_incremental(state: PRReviewState) -> dict:
     Compares content hashes of files in the current PR against the last
     stored review.  Files whose hash hasn't changed are skipped.
     """
+    if state.get("error"):
+        return {"previously_reviewed": {}, "files_needing_review": []}
+
     files_to_review = state.get("files_to_review", [])
     repo_path = state.get("repo_local_path", "")
     head_sha = state.get("head_sha", "")
@@ -184,6 +193,9 @@ async def check_incremental(state: PRReviewState) -> dict:
 
 async def run_security_scan(state: PRReviewState) -> dict:
     """Run Bandit and Semgrep on changed files."""
+    if state.get("error"):
+        return {"security_findings": []}
+
     repo_path = state.get("repo_local_path")
     if not repo_path:
         logger.warning("No repo_local_path set, skipping security scan")
@@ -201,6 +213,9 @@ async def run_security_scan(state: PRReviewState) -> dict:
 
 async def review_files(state: PRReviewState) -> dict:
     """LLM reviews each file concurrently (max 5 in-flight)."""
+    if state.get("error"):
+        return {"file_reviews": []}
+
     # Prefer files_needing_review (from incremental check) over files_to_review
     files = state.get("files_needing_review") or state.get("files_to_review", [])
     if not files:
@@ -260,6 +275,9 @@ async def review_files(state: PRReviewState) -> dict:
 
 async def synthesize(state: PRReviewState) -> dict:
     """Merge per-file comments, deduplicate, and produce summary."""
+    if state.get("error"):
+        return {"inline_comments": [], "summary": "", "review_event": "COMMENT"}
+
     file_reviews = state.get("file_reviews", [])
 
     # Collect all comments from per-file reviews
@@ -454,6 +472,10 @@ async def persist_results(state: PRReviewState) -> dict:
     2. Save the review record (hashes + summary) for incremental review.
     3. Index the repo in OpenViking for codebase knowledge (non-blocking).
     """
+    if state.get("error"):
+        logger.warning("Skipping persist_results due to prior error: %s", state["error"])
+        return {}
+
     repo_full_name = state.get("repo_full_name", "")
     pr_number = state.get("pr_number", 0)
     head_sha = state.get("head_sha", "")
