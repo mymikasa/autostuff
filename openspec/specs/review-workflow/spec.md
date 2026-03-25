@@ -12,19 +12,27 @@ The system SHALL define a LangGraph `StateGraph` using `PRReviewState` as state 
 - **THEN** all 9 nodes MUST execute in sequence and the final state MUST contain all fields populated (even if with empty/default values)
 
 ### Requirement: Each stub node returns its responsible state fields
-Each node function SHALL accept `PRReviewState` and return a `dict` containing only the fields that node is responsible for. Stub implementations SHALL return type-correct default values (empty lists, empty strings, empty dicts as appropriate).
+Each node function SHALL accept `PRReviewState` and return a `dict` containing only the fields that node is responsible for. The `fetch_pr_metadata` and `post_review` nodes SHALL call real services instead of returning stub data. All other nodes SHALL remain as stubs returning type-correct default values.
 
-#### Scenario: fetch_pr_metadata stub returns metadata fields
-- **WHEN** `fetch_pr_metadata` is called with initial state
-- **THEN** it MUST return a dict with keys `pr_title`, `pr_body`, `changed_files`, `diff_text`
+#### Scenario: fetch_pr_metadata returns real GitHub PR data
+- **WHEN** `fetch_pr_metadata` is called with a state containing valid `repo_full_name` and `pr_number`
+- **THEN** it MUST call `github_service` to fetch real PR data and return a dict with `pr_title` (actual PR title), `pr_body` (actual PR body), `changed_files` (list of real changed file dicts), and `diff_text` (actual unified diff)
+
+#### Scenario: fetch_pr_metadata handles missing repository
+- **WHEN** `fetch_pr_metadata` is called and the local repo path does not exist
+- **THEN** it MUST return a dict with `error` set to a descriptive message and other fields as empty defaults
+
+#### Scenario: post_review posts real review to GitHub
+- **WHEN** `post_review` is called with a state containing `inline_comments`, `summary`, and `review_event`
+- **THEN** it MUST call `github_service.post_review()` to create an atomic GitHub Review and return a dict with `github_review_id` set to the actual review ID returned by GitHub
+
+#### Scenario: post_review handles empty review gracefully
+- **WHEN** `post_review` is called with empty `inline_comments` and a summary
+- **THEN** it MUST still post the review with the summary body and return the review ID
 
 #### Scenario: synthesize stub returns review conclusion fields
 - **WHEN** `synthesize` is called
 - **THEN** it MUST return a dict with keys `inline_comments`, `summary`, `review_event` where `review_event` is one of "APPROVE", "REQUEST_CHANGES", "COMMENT"
-
-#### Scenario: post_review stub returns output fields
-- **WHEN** `post_review` is called
-- **THEN** it MUST return a dict with key `github_review_id` set to a stub integer value
 
 ### Requirement: Graph is importable as module-level singleton
 The system SHALL expose a `review_graph` object at module level in `app/agents/graph.py` that is the compiled graph, ready to be invoked by API handlers.
