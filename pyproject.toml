@@ -1,0 +1,24 @@
+[project]
+name = "autostuff"
+version = "0.1.0"
+description = "GitHub PR Review Agent powered by LangGraph and MCP"
+authors = [
+    { name = "Mikasa", email = "mikasa@example.com" }
+]
+dependencies = [
+    "fastapi",
+    "uvicorn",
+    "pydantic",
+    "pydantic-settings",
+    "langgraph",
+    "langchain-openai",
+    "langchain-anthropic",
+    "langchain-community",
+    "PyGithub",
+    "httpx",
+    "python-dotenv",
+    "openviking",
+]
+
+[tool.setuptools]
+packages = ["app"]
