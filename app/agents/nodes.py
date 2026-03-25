@@ -1,15 +1,25 @@
 """Node implementations for the PR review LangGraph workflow.
 
 Each node accepts PRReviewState and returns a partial dict with the fields
-it is responsible for. Nodes for fetch_pr_metadata and post_review call real
-services; remaining nodes are stubs pending Phase 3/4 implementation.
+it is responsible for. Nodes for fetch_pr_metadata, post_review, smart_filter,
+run_security_scan, review_files, and synthesize are implemented.
+load_context, check_incremental, persist_results are stubs pending Phase 4.
 """
 
+import asyncio
+import json
 import logging
+import re
 
+from app.core.config import settings
 from app.schemas.state import PRReviewState
 from app.services.github_service import GitHubService
 from app.services.git_service import GitService
+from app.services.llm_service import get_llm
+from app.services.security_service import SecurityService
+from app.tools.file_classifier import classify_files
+from app.prompts.review import build_file_review_prompt
+from app.prompts.summary import build_summary_prompt
 
 logger = logging.getLogger(__name__)
 
@@ -61,10 +71,21 @@ async def load_context(state: PRReviewState) -> dict:
 
 async def smart_filter(state: PRReviewState) -> dict:
     """Classify files by risk and select which to review."""
+    changed_files = state.get("changed_files", [])
+    if not changed_files:
+        return {"file_priority": [], "files_to_review": [], "files_skipped": []}
+
+    file_priority, files_to_review, files_skipped = classify_files(
+        changed_files, max_files=settings.MAX_FILES_TO_REVIEW
+    )
+    logger.info(
+        "smart_filter: %d to review, %d skipped",
+        len(files_to_review), len(files_skipped),
+    )
     return {
-        "file_priority": [],
-        "files_to_review": [],
-        "files_skipped": [],
+        "file_priority": file_priority,
+        "files_to_review": files_to_review,
+        "files_skipped": files_skipped,
     }
 
 
@@ -78,25 +99,210 @@ async def check_incremental(state: PRReviewState) -> dict:
 
 async def run_security_scan(state: PRReviewState) -> dict:
     """Run Bandit and Semgrep on changed files."""
-    return {
-        "security_findings": [],
-    }
+    repo_path = state.get("repo_local_path")
+    if not repo_path:
+        logger.warning("No repo_local_path set, skipping security scan")
+        return {"security_findings": []}
+
+    changed_filenames = [f.get("filename", "") for f in state.get("changed_files", [])]
+    if not changed_filenames:
+        return {"security_findings": []}
+
+    svc = SecurityService()
+    findings = await svc.scan_files(changed_filenames, repo_path)
+    logger.info("Security scan found %d findings", len(findings))
+    return {"security_findings": findings}
 
 
 async def review_files(state: PRReviewState) -> dict:
-    """LLM reviews each file needing review."""
-    return {
-        "file_reviews": [],
-    }
+    """LLM reviews each file concurrently (max 5 in-flight)."""
+    # Prefer files_needing_review (from incremental check) over files_to_review
+    files = state.get("files_needing_review") or state.get("files_to_review", [])
+    if not files:
+        return {"file_reviews": []}
+
+    llm = get_llm()
+    diff_text = state.get("diff_text", "")
+    review_rules = state.get("review_rules", "")
+    security_findings = state.get("security_findings", [])
+    git_svc = GitService()
+    repo_path = state.get("repo_local_path", "")
+    head_sha = state.get("head_sha", "")
+
+    sem = asyncio.Semaphore(5)
+
+    async def _review_one(file_path: str) -> dict:
+        async with sem:
+            # Read file content
+            content = ""
+            if repo_path and head_sha:
+                content = git_svc.read_file_at_commit(repo_path, head_sha, file_path) or ""
+
+            # Extract per-file diff
+            file_diff = _extract_file_diff(diff_text, file_path)
+
+            # Filter security findings for this file
+            file_findings = [f for f in security_findings if f.get("path") == file_path]
+
+            prompt = build_file_review_prompt(
+                file_path=file_path,
+                file_content=content,
+                diff=file_diff,
+                review_rules=review_rules,
+                security_findings=file_findings or None,
+            )
+
+            try:
+                response = await llm.ainvoke(prompt)
+                text = response.content if hasattr(response, "content") else str(response)
+                comments = _parse_json_comments(text, file_path)
+            except Exception as exc:
+                logger.warning("LLM review failed for %s: %s", file_path, exc)
+                comments = []
+
+            return {
+                "path": file_path,
+                "comments": comments,
+                "risk_level": "medium",
+                "skipped": False,
+                "skip_reason": None,
+            }
+
+    file_reviews = await asyncio.gather(*[_review_one(f) for f in files])
+    logger.info("Reviewed %d files", len(file_reviews))
+    return {"file_reviews": list(file_reviews)}
 
 
 async def synthesize(state: PRReviewState) -> dict:
     """Merge per-file comments, deduplicate, and produce summary."""
+    file_reviews = state.get("file_reviews", [])
+
+    # Collect all comments from per-file reviews
+    all_comments: list[dict] = []
+    for fr in file_reviews:
+        all_comments.extend(fr.get("comments", []))
+
+    # Deduplicate by (path, line, category), keep higher severity
+    severity_rank = {"critical": 3, "warning": 2, "suggestion": 1}
+    seen: dict[tuple, dict] = {}
+    for c in all_comments:
+        key = (c.get("path"), c.get("line"), c.get("category"))
+        existing = seen.get(key)
+        if existing is None or severity_rank.get(c.get("severity"), 0) > severity_rank.get(existing.get("severity"), 0):
+            seen[key] = c
+    deduped = list(seen.values())
+
+    # Add side field for GitHub API compatibility
+    inline_comments = []
+    for c in deduped:
+        inline_comments.append({
+            "path": c.get("path", ""),
+            "line": c.get("line", 0),
+            "side": "RIGHT",
+            "body": c.get("body", ""),
+            "category": c.get("category", ""),
+            "severity": c.get("severity", ""),
+        })
+
+    # Determine review event based on severities
+    severities = {c.get("severity") for c in inline_comments}
+    if "critical" in severities:
+        review_event = "REQUEST_CHANGES"
+    elif "warning" in severities:
+        review_event = "COMMENT"
+    else:
+        review_event = "APPROVE"
+
+    # Generate summary via LLM
+    summary = ""
+    if inline_comments:
+        try:
+            llm = get_llm()
+            prompt = build_summary_prompt(
+                all_comments=deduped,
+                pr_title=state.get("pr_title", ""),
+                pr_body=state.get("pr_body", ""),
+            )
+            response = await llm.ainvoke(prompt)
+            text = response.content if hasattr(response, "content") else str(response)
+            parsed = _parse_json_object(text)
+            summary = parsed.get("summary", text)
+            # LLM may also suggest event; use rule-based decision as authoritative
+        except Exception as exc:
+            logger.warning("Summary generation failed: %s", exc)
+            summary = f"Review complete. Found {len(inline_comments)} issue(s)."
+    else:
+        summary = "No issues found. The code looks good."
+
+    logger.info(
+        "Synthesize: %d comments, event=%s", len(inline_comments), review_event
+    )
     return {
-        "inline_comments": [],
-        "summary": "[stub] No issues found.",
-        "review_event": "COMMENT",
+        "inline_comments": inline_comments,
+        "summary": summary,
+        "review_event": review_event,
     }
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _extract_file_diff(full_diff: str, file_path: str) -> str:
+    """Extract the diff section for a specific file from a unified diff."""
+    pattern = rf"(diff --git a/{re.escape(file_path)} .*?)(?=diff --git |\Z)"
+    match = re.search(pattern, full_diff, re.DOTALL)
+    return match.group(1).strip() if match else ""
+
+
+def _parse_json_comments(text: str, file_path: str) -> list[dict]:
+    """Parse LLM response into a list of comment dicts.
+
+    Tries direct JSON parse first, then falls back to extracting JSON from text.
+    """
+    text = text.strip()
+
+    # Try direct parse
+    try:
+        data = json.loads(text)
+        if isinstance(data, list):
+            return data
+    except json.JSONDecodeError:
+        pass
+
+    # Fallback: extract JSON array from markdown code block or text
+    match = re.search(r"\[.*\]", text, re.DOTALL)
+    if match:
+        try:
+            data = json.loads(match.group())
+            if isinstance(data, list):
+                return data
+        except json.JSONDecodeError:
+            pass
+
+    logger.warning("Could not parse JSON comments for %s", file_path)
+    return []
+
+
+def _parse_json_object(text: str) -> dict:
+    """Parse a JSON object from LLM response text."""
+    text = text.strip()
+    try:
+        data = json.loads(text)
+        if isinstance(data, dict):
+            return data
+    except json.JSONDecodeError:
+        pass
+
+    match = re.search(r"\{.*\}", text, re.DOTALL)
+    if match:
+        try:
+            data = json.loads(match.group())
+            if isinstance(data, dict):
+                return data
+        except json.JSONDecodeError:
+            pass
+    return {}
 
 
 async def post_review(state: PRReviewState) -> dict:
@@ -122,13 +328,33 @@ async def post_review(state: PRReviewState) -> dict:
                     "body": ic["body"],
                 })
 
-        review_id = gh.post_review(
-            repo_full_name=state["repo_full_name"],
-            pr_number=state["pr_number"],
-            summary=state.get("summary", ""),
-            event=state.get("review_event", "COMMENT"),
-            comments=comments,
-        )
+        event = state.get("review_event", "COMMENT")
+
+        try:
+            review_id = gh.post_review(
+                repo_full_name=state["repo_full_name"],
+                pr_number=state["pr_number"],
+                summary=state.get("summary", ""),
+                event=event,
+                comments=comments,
+            )
+        except Exception as post_exc:
+            # GitHub returns 422 when trying to APPROVE/REQUEST_CHANGES on own PR.
+            # Retry as COMMENT.
+            if event != "COMMENT" and "422" in str(post_exc):
+                logger.info(
+                    "Retrying as COMMENT (cannot %s own PR): %s", event, post_exc
+                )
+                review_id = gh.post_review(
+                    repo_full_name=state["repo_full_name"],
+                    pr_number=state["pr_number"],
+                    summary=state.get("summary", ""),
+                    event="COMMENT",
+                    comments=comments,
+                )
+            else:
+                raise
+
         return {"github_review_id": review_id}
 
     except Exception as exc:

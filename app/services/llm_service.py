@@ -4,7 +4,7 @@ from langchain_core.language_models.chat_models import BaseChatModel
 
 from app.core.config import settings
 
-_SUPPORTED_PROVIDERS = ("openai", "anthropic")
+_SUPPORTED_PROVIDERS = ("openai", "anthropic", "deepseek")
 
 
 def get_llm() -> BaseChatModel:
@@ -35,6 +35,18 @@ def get_llm() -> BaseChatModel:
         return ChatAnthropic(
             model=settings.LLM_MODEL,
             api_key=settings.ANTHROPIC_API_KEY,
+        )
+
+    if provider == "deepseek":
+        if not settings.DEEPSEEK_API_KEY:
+            raise ValueError(
+                "DEEPSEEK_API_KEY is required when LLM_PROVIDER is 'deepseek'"
+            )
+        from langchain_deepseek import ChatDeepSeek
+
+        return ChatDeepSeek(
+            model=settings.LLM_MODEL,
+            api_key=settings.DEEPSEEK_API_KEY,
         )
 
     raise ValueError(

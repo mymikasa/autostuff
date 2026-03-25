@@ -211,4 +211,4 @@ __marimo__/
 .claude/
 .codex/
 .gemini/
-*.example
+.env.example

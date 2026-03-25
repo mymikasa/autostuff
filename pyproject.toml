@@ -15,7 +15,8 @@ dependencies = [
     "langchain-anthropic",
     "langchain-community",
     "PyGithub",
-    "httpx",
+    "httpx[socks]",
+    "langchain-deepseek",
     "python-dotenv",
     "openviking",
 ]
